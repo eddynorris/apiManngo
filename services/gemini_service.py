@@ -21,6 +21,46 @@ def _to_native(obj):
     return obj
 
 
+_TITULO_DIFERENCIACION = "Diferenciación Crítica de Traslados vs Guías:"
+
+
+def _partir_system_prompt(prompt):
+    """Divide SYSTEM_PROMPT en las piezas con las que se arma un prompt por intención.
+
+    Devuelve las reglas comunes, las viñetas de diferenciación por clave, el
+    mapeo por función (con sus sublíneas) y el cierre, reutilizando el texto
+    original para que ambos prompts no se desincronicen.
+    """
+    cabecera, mapeo_y_cierre = prompt.split("Mapeo de Herramientas:", 1)
+    texto_mapeo, cierre = mapeo_y_cierre.split("Restricción:", 1)
+    reglas_comunes, texto_diferenciacion = cabecera.split(_TITULO_DIFERENCIACION, 1)
+
+    vinetas = {}
+    for linea in texto_diferenciacion.splitlines():
+        linea = linea.strip()
+        if "solicitar_guia_remision" in linea:
+            vinetas["guia"] = linea
+        elif "registrar_transferencia" in linea:
+            vinetas["traslado"] = linea
+
+    mapeo = {}
+    funcion_actual = None
+    for linea in texto_mapeo.splitlines():
+        coincidencia = re.match(r"^\d+\.\s+([a-z_]+)", linea)
+        if coincidencia:
+            funcion_actual = coincidencia.group(1)
+            mapeo[funcion_actual] = [linea]
+        elif funcion_actual and linea.strip():
+            mapeo[funcion_actual].append(linea)
+
+    return (
+        reglas_comunes.strip(),
+        vinetas,
+        {nombre: "\n".join(lineas) for nombre, lineas in mapeo.items()},
+        cierre.strip(),
+    )
+
+
 class GeminiService:
     MODEL_NAME = "gemini-flash-lite-latest"
     MAX_INPUT_LENGTH = 2000
@@ -380,6 +420,24 @@ Mapeo de Herramientas:
 
 Restricción: NUNCA inventes información. Tu output DEBE ser únicamente el function call correspondiente sin texto adicional."""
 
+    # Piezas de SYSTEM_PROMPT para armar los prompts reducidos por intención.
+    _REGLAS_COMUNES, _VINETAS_DIFERENCIACION, _MAPEO_FUNCIONES, _CIERRE_PROMPT = (
+        _partir_system_prompt(SYSTEM_PROMPT)
+    )
+
+    # Funciones que se mandan a Gemini según el botón del menú elegido.
+    INTENCIONES = {
+        "venta": ("interpretar_operacion", "registrar_ventas_lote"),
+        "pago": ("registrar_pago",),
+        "gasto": ("registrar_gasto",),
+        "deposito": ("registrar_deposito",),
+        "produccion": ("registrar_produccion",),
+        "compra": ("registrar_compra_insumos",),
+        "traslado": ("registrar_transferencia",),
+        "guia": ("solicitar_guia_remision",),
+        "cliente": ("registrar_cliente",),
+    }
+
     def __init__(self):
         api_key = os.environ.get("GOOGLE_API_KEY")
         if not api_key:
@@ -394,6 +452,51 @@ Restricción: NUNCA inventes información. Tu output DEBE ser únicamente el fun
             tools=self.TOOLS,
             system_instruction=self.SYSTEM_PROMPT,
         )
+        # Modelos por intención: se construyen de forma perezosa y se reutilizan.
+        self._modelos_intencion = {}
+
+    def tools_para(self, intencion):
+        """Declaraciones de función que se mandan a Gemini para una intención."""
+        if intencion is None:
+            return self.TOOLS
+
+        nombres = self.INTENCIONES[intencion]  # KeyError si la clave no existe
+        declaraciones = [
+            declaracion
+            for declaracion in self.TOOLS[0]["function_declarations"]
+            if declaracion["name"] in nombres
+        ]
+        return [{"function_declarations": declaraciones}]
+
+    def prompt_para(self, intencion):
+        """SYSTEM_PROMPT reducido a las reglas comunes y al mapeo de la intención."""
+        if intencion is None:
+            return self.SYSTEM_PROMPT
+
+        funciones = self.INTENCIONES[intencion]  # KeyError si la clave no existe
+        partes = [self._REGLAS_COMUNES]
+        vineta = self._VINETAS_DIFERENCIACION.get(intencion)
+        if vineta:
+            partes.append(f"{_TITULO_DIFERENCIACION}\n{vineta}")
+        partes.append("Mapeo de Herramientas:")
+        partes.extend(self._MAPEO_FUNCIONES[funcion] for funcion in funciones)
+        partes.append(f"Restricción: {self._CIERRE_PROMPT}")
+        return "\n\n".join(partes)
+
+    def _modelo_para(self, intencion):
+        """Modelo de Gemini para una intención; se construye una vez y se reutiliza."""
+        if intencion is None:
+            return self._model
+
+        modelo = self._modelos_intencion.get(intencion)
+        if modelo is None:
+            modelo = genai.GenerativeModel(
+                self.MODEL_NAME,
+                tools=self.tools_para(intencion),
+                system_instruction=self.prompt_para(intencion),
+            )
+            self._modelos_intencion[intencion] = modelo
+        return modelo
 
     def _sanitize_input(self, text):
         """Sanitizacion robusta contra prompt injection y entradas malformadas."""
@@ -512,94 +615,63 @@ Restricción: NUNCA inventes información. Tu output DEBE ser únicamente el fun
 
         return args
 
-    def _generate_with_retry(self, contents):
+    def _generate_with_retry(self, contents, intencion=None):
         """Llama a Gemini con timeout y un reintento ante fallos transitorios
         (red, timeout, 5xx de la API). Errores no transitorios (validación,
         auth, etc.) se propagan de inmediato sin reintentar."""
+        modelo = self._modelo_para(intencion)
         try:
-            return self._model.generate_content(
+            response = modelo.generate_content(
                 contents,
                 request_options={"timeout": self.REQUEST_TIMEOUT_S},
             )
         except (GoogleAPICallError, RetryError, TimeoutError, ConnectionError) as e:
             logger.warning(f"Fallo transitorio en Gemini, reintentando: {e}")
             time.sleep(self.RETRY_DELAY_S)
-            return self._model.generate_content(
+            response = modelo.generate_content(
                 contents,
                 request_options={"timeout": self.REQUEST_TIMEOUT_S},
             )
+        self._registrar_tokens(response, intencion)
+        return response
 
-    def process_command(self, text, history=None):
-        """Procesa un comando de texto usando Gemini, con historial de conversación opcional."""
+    @staticmethod
+    def _registrar_tokens(response, intencion=None):
+        """Registra en el log los tokens consumidos de una respuesta de Gemini."""
+        usage = getattr(response, "usage_metadata", None)
+        if not usage:
+            return
+        logger.info(
+            "gemini_tokens origen=%s entrada=%s salida=%s total=%s",
+            intencion or "libre",
+            getattr(usage, "prompt_token_count", None),
+            getattr(usage, "candidates_token_count", None),
+            getattr(usage, "total_token_count", None),
+        )
+
+    def process_command(self, text, history=None, intencion=None):
+        """Procesa un comando de texto usando Gemini, con historial de conversación opcional.
+
+        Con ``intencion`` solo se mandan las funciones y el prompt de esa
+        intención, sin historial; si Gemini no devuelve una función de esa
+        intención se repite una sola vez con las 12 funciones y el historial.
+        """
         try:
             clean_text = self._sanitize_input(text)
 
-            contents = []
-            if history and isinstance(history, list):
-                # Ventana acotada: sin límite, el historial crece indefinidamente
-                # y cada request manda más tokens (costo y latencia crecientes).
-                for h in history[-self.MAX_HISTORY_TURNS:]:
-                    role, parts = h.get("role"), h.get("parts")
-                    if role in ("user", "model") and parts:
-                        contents.append({
-                            "role": role,
-                            "parts": parts if isinstance(parts, list) else [parts]
-                        })
+            resultado = self._ejecutar_comando(
+                clean_text, None if intencion else history, intencion
+            )
+            if not intencion:
+                return resultado
 
-            # La fecha se inyecta aquí (no en el system prompt) para mantener
-            # el system prompt estático y aprovechar el cacheo de contexto.
-            fecha_actual = get_peru_now().strftime('%Y-%m-%d %H:%M')
-            contents.append({
-                "role": "user",
-                "parts": [f"[Fecha/hora actual: {fecha_actual}] {clean_text}"]
-            })
-
-            response = self._generate_with_retry(contents)
-
-            if not response.candidates:
-                default_msg = "No entendí el comando. Intenta reformular."
-                return {
-                    "action": "none",
-                    "message": default_msg,
-                    "history_entry": {"user": clean_text, "model": default_msg}
-                }
-
-            parts = response.candidates[0].content.parts
-            text_response = next((p.text for p in parts if getattr(p, 'text', None)), None)
-            fn_part = next((p for p in parts if getattr(p, 'function_call', None)), None)
-
-            if fn_part:
-                fn_call = fn_part.function_call
-                args_dict = _to_native(fn_call.args)
-
-                try:
-                    args_dict = self._validate_output(fn_call.name, args_dict)
-                except ValueError as ve:
-                    logger.error(f"Validation error: {ve}")
-                    msg = f"Error de validacion: {ve}"
-                    return {
-                        "action": "error",
-                        "message": msg,
-                        "history_entry": {"user": clean_text, "model": msg}
-                    }
-
-                model_summary = text_response or (
-                    f"Solicitó ejecutar la función {fn_call.name} con los datos: "
-                    f"{json.dumps(args_dict, ensure_ascii=False)}"
-                )
-                return {
-                    "action": fn_call.name,
-                    "args": args_dict,
-                    "message": text_response or f"Procesando: {fn_call.name}",
-                    "history_entry": {"user": clean_text, "model": model_summary}
-                }
-
-            default_msg = text_response or "No entendí el comando. Intenta reformular."
-            return {
-                "action": "none",
-                "message": default_msg,
-                "history_entry": {"user": clean_text, "model": default_msg}
-            }
+            accion = resultado.get("action")
+            if accion == "none":
+                return self._ejecutar_comando(clean_text, history, None)
+            funciones = self.INTENCIONES.get(intencion, ())
+            if accion not in ("error", "security_block") and accion not in funciones:
+                return self._ejecutar_comando(clean_text, history, None)
+            return resultado
 
         except ValueError as ve:
             logger.warning(f"Security/validation block: {ve}")
@@ -615,6 +687,75 @@ Restricción: NUNCA inventes información. Tu output DEBE ser únicamente el fun
                 "message": f"Error interno al procesar comando: {e}",
                 "history_entry": {"user": text, "model": f"Error interno: {e}"}
             }
+
+    def _ejecutar_comando(self, clean_text, history, intencion):
+        """Ejecuta una llamada al modelo (libre o de una intención) y arma el resultado."""
+        contents = []
+        if history and isinstance(history, list):
+            # Ventana acotada: sin límite, el historial crece indefinidamente
+            # y cada request manda más tokens (costo y latencia crecientes).
+            for h in history[-self.MAX_HISTORY_TURNS:]:
+                role, parts = h.get("role"), h.get("parts")
+                if role in ("user", "model") and parts:
+                    contents.append({
+                        "role": role,
+                        "parts": parts if isinstance(parts, list) else [parts]
+                    })
+
+        # La fecha se inyecta aquí (no en el system prompt) para mantener
+        # el system prompt estático y aprovechar el cacheo de contexto.
+        fecha_actual = get_peru_now().strftime('%Y-%m-%d %H:%M')
+        contents.append({
+            "role": "user",
+            "parts": [f"[Fecha/hora actual: {fecha_actual}] {clean_text}"]
+        })
+
+        response = self._generate_with_retry(contents, intencion)
+
+        if not response.candidates:
+            default_msg = "No entendí el comando. Intenta reformular."
+            return {
+                "action": "none",
+                "message": default_msg,
+                "history_entry": {"user": clean_text, "model": default_msg}
+            }
+
+        parts = response.candidates[0].content.parts
+        text_response = next((p.text for p in parts if getattr(p, 'text', None)), None)
+        fn_part = next((p for p in parts if getattr(p, 'function_call', None)), None)
+
+        if fn_part:
+            fn_call = fn_part.function_call
+            args_dict = _to_native(fn_call.args)
+
+            try:
+                args_dict = self._validate_output(fn_call.name, args_dict)
+            except ValueError as ve:
+                logger.error(f"Validation error: {ve}")
+                msg = f"Error de validacion: {ve}"
+                return {
+                    "action": "error",
+                    "message": msg,
+                    "history_entry": {"user": clean_text, "model": msg}
+                }
+
+            model_summary = text_response or (
+                f"Solicitó ejecutar la función {fn_call.name} con los datos: "
+                f"{json.dumps(args_dict, ensure_ascii=False)}"
+            )
+            return {
+                "action": fn_call.name,
+                "args": args_dict,
+                "message": text_response or f"Procesando: {fn_call.name}",
+                "history_entry": {"user": clean_text, "model": model_summary}
+            }
+
+        default_msg = text_response or "No entendí el comando. Intenta reformular."
+        return {
+            "action": "none",
+            "message": default_msg,
+            "history_entry": {"user": clean_text, "model": default_msg}
+        }
 
 
 # Instancia global
