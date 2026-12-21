@@ -111,6 +111,9 @@ alinearla con la baseline (`flask db stamp d312602d0682`) tras un respaldo.
 - Los reportes filtran y agrupan por **día de negocio de Lima** (`utils.date_utils.filtro_dias_peru` y `dia_peru_sql`),
   nunca con `func.date(columna_utc)`.
 - En producción `app.py` **exige** `LIMITER_STORAGE_URI` (o `RATELIMIT_STORAGE_URI`) con `redis://`/`rediss://`.
+- El bot de Telegram muestra un menú de botones en chat privado (`/start`, `/help`, `/menu`, «hola», «menu», «menú»); tras pulsar
+  una operación, el siguiente texto va a Gemini solo con las funciones de esa intención (`GeminiService.INTENCIONES`), sin historial,
+  con un único reintento con las 12 funciones. «Stock» y «Deudas» responden directo sin Gemini.
 - El envío SUNAT está deshabilitado salvo `SUNAT_ENVIO_HABILITADO=true`; la XML se valida en local solo con XSD.
 
 ## 7. Zonas sensibles (requieren confirmación humana explícita)

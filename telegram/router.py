@@ -12,6 +12,7 @@ from services.gemini_service import gemini_service
 from services.money import monto_decimal_positivo
 from services.recordatorio_service import marcar_contactado
 from services.telegram_service import telegram_service
+from telegram import ui
 from telegram.context import clear_user_context, update_user_history
 from telegram.handlers.consulta import ConsultaHandler
 from telegram.handlers.guia_sunat import GuiaSunatHandler, enviar_tarjeta_guia
@@ -36,6 +37,9 @@ from telegram.state_machine import ConversationState, StateMachine
 from utils.date_utils import get_peru_now
 
 logger = logging.getLogger(__name__)
+
+# Textos (en minúsculas) que muestran el menú de botones (S1).
+_MENU_DISPARADORES = {"/start", "/help", "/menu", "hola", "menu", "menú"}
 
 
 def _positive_telegram_id(value) -> bool:
@@ -75,6 +79,18 @@ def _borrador_actual(user):
             datos = datos["original_context"]
         contexto = datos
     return copy.deepcopy(contexto) if contexto else None
+
+
+def _operacion_a_medias(user):
+    """True si hay una operación en curso (cualquiera distinta de una intención de menú en espera).
+
+    Cuenta también el borrador de una tarjeta sin confirmar, que se guarda como
+    un diccionario plano sin ``state``.
+    """
+    contexto = user.telegram_context
+    if not contexto:
+        return False
+    return contexto.get("state") != ConversationState.AWAITING_MENU_TEXT.value
 
 
 def _message_id_tarjeta(user):
@@ -169,69 +185,98 @@ class TelegramRouter:
 
             # === MÁQUINA DE ESTADOS: Verificar si hay un flujo activo ===
             ctx = StateMachine.get_context(user)
-            if ctx.state not in (ConversationState.IDLE, ConversationState.AWAITING_CONFIRMATION):
+            es_menu = text.lower() in _MENU_DISPARADORES
+            en_flujo = ctx.state not in (
+                ConversationState.IDLE,
+                ConversationState.AWAITING_CONFIRMATION,
+                ConversationState.AWAITING_MENU_TEXT,
+            )
+
+            # Menú de botones (S1). Dentro de un flujo de preguntas el texto sigue
+            # siendo primero una respuesta a esa pregunta, como antes del menú.
+            if es_menu and not en_flujo:
+                TelegramRouter._mostrar_menu(chat_id, user)
+                return
+
+            intencion = None
+            if ctx.state == ConversationState.AWAITING_MENU_TEXT:
+                # Botón del menú pulsado: el siguiente texto es su operación (S3)
+                intencion = ctx.action
+                StateMachine.clear_context(user)
+            elif en_flujo:
                 # El usuario está en medio de un flujo conversacional
                 result = StateMachine.handle_user_response(user, text)
                 if result:
                     TelegramRouter._handle_flow_response(chat_id, user, result)
                     return
 
-            if text.lower() in ["/start", "/help", "hola"]:
-                welcome_msg = (
-                    f"👋 ¡Hola <b>{user.username}</b>!\n\n"
-                    f"Bienvenido al asistente de <b>Manngo</b> via Telegram. Puedes escribirme comandos en lenguaje natural para realizar operaciones:\n\n"
-                    f"• <b>Ventas:</b> <i>'vendí 3 sacos de 20 a juan pérez pago completo'</i>\n"
-                    f"• <b>Gastos:</b> <i>'gasté 40 soles en combustible categoría logistica'</i>\n"
-                    f"• <b>Pagos:</b> <i>'abono de maría de 100 soles por yape'</i>\n"
-                    f"• <b>Depósitos:</b> <i>'depositados 300 soles en cuenta con referencia 8394'</i>\n"
-                    f"• <b>Producción:</b> <i>'se produjeron 10 sacos de briquetas de 5kg'</i>\n\n"
-                    f"¿Qué deseas realizar hoy?"
-                )
-                telegram_service.send_message(chat_id, welcome_msg)
+            if es_menu:
+                TelegramRouter._mostrar_menu(chat_id, user)
                 return
 
             telegram_service.send_message(chat_id, "🔄 <i>Procesando con Gemini...</i>")
-            result = gemini_service.process_command(text, user.telegram_history)
+            if intencion:
+                result = gemini_service.process_command(text, None, intencion=intencion)
+            else:
+                result = gemini_service.process_command(text, user.telegram_history)
 
             history_entry = result.get("history_entry")
             if history_entry:
                 update_user_history(user, history_entry["user"], history_entry["model"])
 
-            action = result.get("action")
-            args = result.get("args", {})
-
-            if action == "interpretar_operacion":
-                VentaHandler.prepare_venta(chat_id, user, args, text, resolver_almacen, buscar_presentacion)
-            elif action == "registrar_ventas_lote":
-                VentaHandler.prepare_ventas_lote(chat_id, user, args, text, resolver_almacen, buscar_presentacion)
-            elif action == "registrar_gasto":
-                PagoHandler.prepare_gasto(chat_id, user, args, text, resolver_almacen)
-            elif action == "registrar_pago":
-                PagoHandler.prepare_pago(chat_id, user, args, resolver_almacen)
-            elif action == "registrar_deposito":
-                PagoHandler.prepare_deposito(chat_id, user, args)
-            elif action == "registrar_produccion":
-                ProduccionHandler.prepare_produccion(chat_id, user, args, text, resolver_almacen, buscar_presentacion)
-            elif action == "registrar_compra_insumos":
-                PagoHandler.prepare_compra_insumos(chat_id, user, args, text, resolver_almacen, buscar_presentacion)
-            elif action == "solicitar_guia_remision":
-                GuiaSunatHandler.prepare_guia_remision(chat_id, user, args, text, resolver_almacen, buscar_presentacion)
-            elif action == "registrar_cliente":
-                VentaHandler.prepare_cliente(chat_id, user, args)
-            elif action == "registrar_transferencia":
-                TransferenciaHandler.prepare_transferencia(chat_id, user, args, text, resolver_almacen, buscar_presentacion)
-            elif action == "consultar_stock":
-                ConsultaHandler.consultar_stock(chat_id, user, args, buscar_presentacion)
-            elif action == "consultar_deudas":
-                ConsultaHandler.consultar_deudas(chat_id, user, args)
-            else:
-                msg = result.get("message", "No entendí la operación. Intenta reformular.")
-                telegram_service.send_message(chat_id, f"ℹ️ {msg}")
-                db.session.commit()
+            TelegramRouter._despachar_resultado(chat_id, user, result, text)
         except Exception as e:
             db.session.rollback()
             friendly_msg = format_user_friendly_error(e)
             telegram_service.send_message(chat_id, friendly_msg)
+
+    @staticmethod
+    def _mostrar_menu(chat_id, user):
+        """Envía el menú de botones; borra una intención de menú que estuviera en espera (S1)."""
+        contexto = user.telegram_context or {}
+        if contexto.get("state") == ConversationState.AWAITING_MENU_TEXT.value:
+            StateMachine.clear_context(user)
+        texto = (
+            f"👋 Hola <b>{user.username}</b>. Bienvenido a <b>Manngo</b>. "
+            f"¿Qué quieres hacer?\n\n"
+            f"<i>También puedes escribirme directo, sin pulsar nada.</i>"
+        )
+        telegram_service.send_message(chat_id, texto, reply_markup=ui.build_menu_keyboard())
+
+    @staticmethod
+    def _despachar_resultado(chat_id, user, result, text):
+        """Reparte el resultado de Gemini a su handler según ``action``."""
+        action = result.get("action")
+        args = result.get("args", {})
+
+        if action == "interpretar_operacion":
+            VentaHandler.prepare_venta(chat_id, user, args, text, resolver_almacen, buscar_presentacion)
+        elif action == "registrar_ventas_lote":
+            VentaHandler.prepare_ventas_lote(chat_id, user, args, text, resolver_almacen, buscar_presentacion)
+        elif action == "registrar_gasto":
+            PagoHandler.prepare_gasto(chat_id, user, args, text, resolver_almacen)
+        elif action == "registrar_pago":
+            PagoHandler.prepare_pago(chat_id, user, args, resolver_almacen)
+        elif action == "registrar_deposito":
+            PagoHandler.prepare_deposito(chat_id, user, args)
+        elif action == "registrar_produccion":
+            ProduccionHandler.prepare_produccion(chat_id, user, args, text, resolver_almacen, buscar_presentacion)
+        elif action == "registrar_compra_insumos":
+            PagoHandler.prepare_compra_insumos(chat_id, user, args, text, resolver_almacen, buscar_presentacion)
+        elif action == "solicitar_guia_remision":
+            GuiaSunatHandler.prepare_guia_remision(chat_id, user, args, text, resolver_almacen, buscar_presentacion)
+        elif action == "registrar_cliente":
+            VentaHandler.prepare_cliente(chat_id, user, args)
+        elif action == "registrar_transferencia":
+            TransferenciaHandler.prepare_transferencia(chat_id, user, args, text, resolver_almacen, buscar_presentacion)
+        elif action == "consultar_stock":
+            ConsultaHandler.consultar_stock(chat_id, user, args, buscar_presentacion)
+        elif action == "consultar_deudas":
+            ConsultaHandler.consultar_deudas(chat_id, user, args)
+        else:
+            msg = result.get("message", "No entendí la operación. Intenta reformular.")
+            telegram_service.send_message(chat_id, f"ℹ️ {msg}")
+            db.session.commit()
 
     @staticmethod
     def _handle_flow_response(chat_id, user, result):
@@ -495,6 +540,42 @@ class TelegramRouter:
         return True
 
     # ------------------------------------------------------------------
+    # Menú de botones
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _callback_menu(chat_id, user, message_id, data):
+        """Botones ``menu:<clave>``: stock/deudas responden directo y el resto espera texto (S2, S7, S10)."""
+        clave = data.split(":", 1)[1] if ":" in data else ""
+
+        if clave == "stock":
+            ConsultaHandler.consultar_stock(chat_id, user, {}, buscar_presentacion)
+            return
+        if clave == "deudas":
+            ConsultaHandler.consultar_deudas(chat_id, user, {})
+            return
+
+        opcion = next((o for o in ui.MENU_OPCIONES if o["clave"] == clave), None)
+        if opcion is None or "ejemplo" not in opcion:
+            telegram_service.send_message(chat_id, "Opción no disponible.")
+            return
+
+        texto = ""
+        if _operacion_a_medias(user):
+            StateMachine.clear_context(user)
+            texto = "Se canceló la operación anterior.\n\n"
+
+        StateMachine.set_menu_intencion(user, clave)
+        texto += (
+            f"{opcion['emoji']} <b>{opcion['nombre']}</b>\n"
+            f"{opcion['indicacion']}\n"
+            f"<i>Ejemplo: {opcion['ejemplo']}</i>\n\n"
+            f"/cancelar para salir."
+        )
+        telegram_service.send_message(
+            chat_id, texto, reply_markup=ui.build_force_reply(opcion["ejemplo"])
+        )
+
+    # ------------------------------------------------------------------
     # Guía de remisión
     # ------------------------------------------------------------------
     @staticmethod
@@ -680,6 +761,10 @@ class TelegramRouter:
         if data == "cancel":
             clear_user_context(user)
             telegram_service.edit_message(chat_id, message_id, "❌ <b>Operación cancelada.</b>")
+            return
+
+        if data.startswith("menu:"):
+            TelegramRouter._callback_menu(chat_id, user, message_id, data)
             return
 
         if data.startswith("guia:"):

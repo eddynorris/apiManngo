@@ -19,6 +19,7 @@ class ConversationState(str, Enum):  # noqa: UP042 (StrEnum cambiaría str())
     AWAITING_PRICE = "awaiting_price"          # Pidiendo precio
     AWAITING_EXTRA_DATA = "awaiting_extra"     # Pidiendo información adicional
     AWAITING_EDIT = "awaiting_edit"            # Esperando edición de datos
+    AWAITING_MENU_TEXT = "awaiting_menu"       # Eligió un botón del menú; espera el texto de la operación
 
 
 class ConversationContext:
@@ -123,6 +124,15 @@ class StateMachine:
             ctx.action = action
         if data:
             ctx.data.update(data)
+        StateMachine.save_context(user, ctx)
+        return ctx
+
+    @staticmethod
+    def set_menu_intencion(user, clave: str):
+        """Guarda la intención elegida en el menú de botones a la espera del texto del usuario."""
+        ctx = ConversationContext(user.id)
+        ctx.state = ConversationState.AWAITING_MENU_TEXT
+        ctx.action = clave
         StateMachine.save_context(user, ctx)
         return ctx
 
