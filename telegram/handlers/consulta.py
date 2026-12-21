@@ -1,11 +1,12 @@
 import logging
 from decimal import Decimal
 
-from sqlalchemy import func
+from sqlalchemy import case, func
 
 from extensions import db
-from models import Almacen, Cliente, Inventario, PresentacionProducto, Venta
+from models import Almacen, Cliente, Inventario, Pago, PresentacionProducto, Venta
 from services.telegram_service import telegram_service
+from telegram.ui import escape_html
 
 logger = logging.getLogger(__name__)
 
@@ -82,43 +83,69 @@ class ConsultaHandler:
 
     @staticmethod
     def consultar_deudas(chat_id, user, args):
+        # El saldo de cada venta (total menos sus pagos) se calcula en SQL: la
+        # propiedad Venta.saldo_pendiente no es una columna y no se puede filtrar.
+        pagos_por_venta = (
+            db.session.query(
+                Pago.venta_id.label("venta_id"),
+                func.sum(Pago.monto).label("total_pagado"),
+            )
+            .group_by(Pago.venta_id)
+            .subquery()
+        )
+        saldo_venta = Venta.total - func.coalesce(pagos_por_venta.c.total_pagado, 0)
+
         cliente_nombre = args.get("cliente_nombre")
         if cliente_nombre:
             cliente = Cliente.query.filter(Cliente.nombre.ilike(f"%{cliente_nombre}%")).first()
             if not cliente:
-                telegram_service.send_message(chat_id, f"❌ No se encontró el cliente '{cliente_nombre}'.")
+                telegram_service.send_message(
+                    chat_id, f"❌ No se encontró el cliente '{escape_html(cliente_nombre)}'."
+                )
                 return
 
-            ventas_pendientes = Venta.query.filter(
-                Venta.cliente_id == cliente.id,
-                Venta.saldo_pendiente > 0,
-                Venta.estado != 'anulado'
-            ).all()
-
-            saldo_total = sum(v.saldo_pendiente for v in ventas_pendientes)
+            ventas_pendientes = (
+                db.session.query(Venta, saldo_venta.label("saldo"))
+                .outerjoin(pagos_por_venta, pagos_por_venta.c.venta_id == Venta.id)
+                .filter(Venta.cliente_id == cliente.id, saldo_venta > 0)
+                .order_by(Venta.id.asc())
+                .all()
+            )
 
             if not ventas_pendientes:
-                telegram_service.send_message(chat_id, f"✅ El cliente <b>{cliente.nombre}</b> no tiene deudas pendientes.")
+                telegram_service.send_message(
+                    chat_id,
+                    f"✅ El cliente <b>{escape_html(cliente.nombre)}</b> no tiene deudas pendientes."
+                )
                 return
 
-            detalles = [f"• Venta #{v.id} (Fecha: {v.created_at.strftime('%Y-%m-%d')}): Deuda S/ {v.saldo_pendiente:.2f}" for v in ventas_pendientes]
+            saldo_total = sum((saldo for _, saldo in ventas_pendientes), 0)
+            detalles = [
+                f"• Venta #{venta.id} (Fecha: {venta.created_at.strftime('%Y-%m-%d')}): "
+                f"Deuda S/ {saldo:.2f}"
+                for venta, saldo in ventas_pendientes
+            ]
             detalles_txt = "\n".join(detalles)
 
             telegram_service.send_message(
                 chat_id,
-                f"💳 <b>Estado de Cuenta - {cliente.nombre}</b>\n\n"
+                f"💳 <b>Estado de Cuenta - {escape_html(cliente.nombre)}</b>\n\n"
                 f"<b>Total Deuda:</b> S/ {saldo_total:.2f}\n\n"
                 f"<b>Ventas pendientes:</b>\n{detalles_txt}"
             )
         else:
             # Consultar top clientes con deudas
-            clientes_con_deuda = db.session.query(
-                Venta.cliente_id,
-                func.sum(Venta.saldo_pendiente).label("deuda_total")
-            ).filter(
-                Venta.saldo_pendiente > 0,
-                Venta.estado != 'anulado'
-            ).group_by(Venta.cliente_id).order_by(func.sum(Venta.saldo_pendiente).desc()).limit(10).all()
+            # Solo suman las ventas con saldo mayor que cero (S14)
+            deuda_total = func.sum(case((saldo_venta > 0, saldo_venta), else_=0))
+            clientes_con_deuda = (
+                db.session.query(Venta.cliente_id, deuda_total.label("deuda_total"))
+                .outerjoin(pagos_por_venta, pagos_por_venta.c.venta_id == Venta.id)
+                .group_by(Venta.cliente_id)
+                .having(deuda_total > 0)
+                .order_by(deuda_total.desc())
+                .limit(10)
+                .all()
+            )
 
             if not clientes_con_deuda:
                 telegram_service.send_message(chat_id, "✅ No hay clientes con deudas pendientes registradas.")
@@ -131,7 +158,7 @@ class ConsultaHandler:
             detalles = []
             for item in clientes_con_deuda:
                 cl = clientes_map.get(item.cliente_id)
-                nombre_cl = cl.nombre if cl else f"Cliente #{item.cliente_id}"
+                nombre_cl = escape_html(cl.nombre if cl else f"Cliente #{item.cliente_id}")
                 detalles.append(f"• <b>{nombre_cl}:</b> S/ {item.deuda_total:.2f}")
 
             detalles_txt = "\n".join(detalles)
