@@ -7,7 +7,7 @@ from flask_jwt_extended import jwt_required
 from flask_restful import Resource
 from sqlalchemy import distinct, func
 
-from common import handle_db_errors
+from common import handle_db_errors, rol_requerido
 
 # Asumiendo que db viene de extensions, ajustar si es models
 from models import (
@@ -154,6 +154,7 @@ def _calcular_resumen_financiero(fecha_inicio, fecha_fin, almacen_id, lote_id):
 
 class ReporteVentasPresentacionResource(Resource):
     @jwt_required()
+    @rol_requerido('admin', 'gerente')
     @handle_db_errors
     def get(self):
         fecha_inicio, fecha_fin, error = _get_date_filters(request.args)
@@ -190,6 +191,7 @@ class ReporteVentasPresentacionResource(Resource):
 
 class ResumenFinancieroResource(Resource):
     @jwt_required()
+    @rol_requerido('admin', 'gerente')
     @handle_db_errors
     def get(self):
         fecha_inicio, fecha_fin, error = _get_date_filters(request.args)
@@ -205,6 +207,7 @@ class ResumenFinancieroResource(Resource):
 
 class ReporteUnificadoResource(Resource):
     @jwt_required()
+    @rol_requerido('admin', 'gerente')
     @handle_db_errors
     def get(self):
         # 1. Filtros
@@ -344,6 +347,7 @@ class ReporteUnificadoResource(Resource):
 
 class DepositosHistorialResource(Resource):
     @jwt_required()
+    @rol_requerido('admin', 'gerente')
     @handle_db_errors
     def get(self):
         """

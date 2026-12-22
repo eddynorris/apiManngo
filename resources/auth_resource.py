@@ -2,24 +2,39 @@ import logging
 from datetime import timedelta
 from typing import Any
 
+from flask import request
 from flask_jwt_extended import create_access_token
 from flask_restful import Resource, reqparse
+from sqlalchemy import func
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash
 
 import config
 from common import AUTH_VERSION_CLAIM
 from models import Almacen, Users
+from services import login_lockout
 
 # Configurar logging
 logger = logging.getLogger(__name__)
 
+CAMPOS_LOGIN = {
+    'username': 'El nombre de usuario es requerido',
+    'password': 'La contraseña es requerida',
+}
+
+
 class AuthResource(Resource):
     def post(self) -> tuple[dict[str, Any], int]:
         try:
+            # Un cuerpo JSON que no sea un objeto, o un campo null, es un 400 igual exista o no el
+            # usuario (antes acababa en 500 solo si la cuenta existía, y eso delataba cuentas).
+            cuerpo = request.get_json(silent=True)
+            if cuerpo is not None and not isinstance(cuerpo, dict):
+                return {'message': 'El cuerpo de la petición debe ser un objeto JSON'}, 400
+
             parser = reqparse.RequestParser()
-            parser.add_argument('username', type=str, required=True, help='El nombre de usuario es requerido')
-            parser.add_argument('password', type=str, required=True, help='La contraseña es requerida')
+            for campo, ayuda in CAMPOS_LOGIN.items():
+                parser.add_argument(campo, type=str, required=True, nullable=False, help=ayuda)
 
             data = parser.parse_args()
 
@@ -27,17 +42,22 @@ class AuthResource(Resource):
             username = data['username'].strip()
             password = data['password']
 
-            # Validaciones básicas para prevenir ataques simples
-            if not username or len(username) < config.MIN_USERNAME_LENGTH:
-                return {'message': f'El nombre de usuario debe tener al menos {config.MIN_USERNAME_LENGTH} caracteres'}, 400
+            if not username:
+                return {'message': 'El nombre de usuario es requerido'}, 400
 
-            # Find user by username (case insensitive)
-            usuario = Users.query.filter(Users.username.ilike(username)).first()
+            # Cuenta bloqueada por intentos fallidos: se rechaza antes de mirar la contraseña
+            if login_lockout.esta_bloqueado(username):
+                logger.warning("Login rechazado por bloqueo de cuenta: %r desde %s", username[:64], request.remote_addr)
+                return {'message': login_lockout.MENSAJE_BLOQUEO}, 429
+
+            # Nombre completo, sin distinguir mayúsculas; % y _ son texto literal (nada de LIKE)
+            usuario = Users.query.filter(func.lower(Users.username) == username.lower()).first()
 
             # Verificación real de credenciales
             if not usuario or not check_password_hash(usuario.password, password):
+                login_lockout.registrar_fallo(username)
                 # Log de intento fallido (sin exponer qué campo falló)
-                logger.warning(f"Intento de login fallido para el usuario: {username}")
+                logger.warning("Intento de login fallido para el usuario: %r desde %s", username[:64], request.remote_addr)
                 return {'message': 'Credenciales inválidas'}, 401
 
             # Determinar expiración del token basado en el rol

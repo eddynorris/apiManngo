@@ -1,3 +1,5 @@
+from flask_limiter.util import get_remote_address
+
 from .almacen_resource import AlmacenResource
 from .auth_resource import AuthResource
 from .chat_resource import ChatResource
@@ -109,6 +111,39 @@ __all__ = [
 from resources.transaccion_resource import TransaccionCompletaResource
 
 
+def _aplicar_limites(api, limiter):
+    """Aplica los límites propios de /auth, /voice/command y el webhook de Telegram.
+
+    Se aplican a la función de vista ya registrada: Flask-Limiter identifica cada ruta por su
+    función de vista, así que decorar la clase del recurso no tenía ningún efecto.
+    """
+    app = api.app
+    if limiter is None or app is None:
+        return
+
+    def vista(recurso):
+        endpoint = recurso.__name__.lower()
+        return endpoint, app.view_functions[endpoint]
+
+    # Login: siempre por IP real, aunque la petición traiga un token válido
+    endpoint, funcion = vista(AuthResource)
+    app.view_functions[endpoint] = limiter.limit(
+        "10/minute",
+        key_func=get_remote_address,
+        error_message="Demasiados intentos de autenticación. Intenta nuevamente en un minuto.",
+    )(funcion)
+
+    # Comandos de voz (Gemini): por usuario
+    endpoint, funcion = vista(VoiceCommandResource)
+    app.view_functions[endpoint] = limiter.limit(
+        "20/minute", error_message="Demasiados comandos de voz. Espera un momento."
+    )(funcion)
+
+    # El webhook de Telegram no cuenta para los límites por defecto
+    endpoint, funcion = vista(TelegramWebhookResource)
+    app.view_functions[endpoint] = limiter.exempt(funcion)
+
+
 def init_resources(api, limiter=None):
     # ... (existing resources)
     api.add_resource(TransaccionCompletaResource, '/transacciones/venta-completa')
@@ -183,12 +218,6 @@ def init_resources(api, limiter=None):
     # Chat
     api.add_resource(ChatResource, '/chat')
 
-    # Voice Commands (Gemini) - Rate limited: 20/minute & Auth: 10/minute
-    if limiter:
-        limiter.limit("10/minute", error_message="Demasiados intentos de autenticación. Intenta nuevamente en un minuto.")(AuthResource)
-        limiter.limit("20/minute", error_message="Demasiados comandos de voz. Espera un momento.")(VoiceCommandResource)
-        limiter.exempt(TelegramWebhookResource)
-
     api.add_resource(VoiceCommandResource, '/voice/command')
     api.add_resource(TelegramWebhookResource, '/telegram/webhook/<string:webhook_token>')
     api.add_resource(TelegramLinkResource, '/telegram/vincular')
@@ -197,3 +226,6 @@ def init_resources(api, limiter=None):
     api.add_resource(VehiculoResource, '/vehiculos', '/vehiculos/<int:registro_id>')
     api.add_resource(ConductorResource, '/conductores', '/conductores/<int:registro_id>')
     api.add_resource(GuiaRemisionResource, '/guias', '/guias/<int:guia_id>')
+
+    # Límites de intentos: al final, cuando todas las vistas ya están registradas
+    _aplicar_limites(api, limiter)

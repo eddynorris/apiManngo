@@ -10,6 +10,7 @@ from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_restful import Api
 from flask_talisman import Talisman
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from scripts.offline_test_env import should_skip_dotenv, validate_testing_database_url
 
@@ -95,6 +96,45 @@ def _validar_storage_limiter(storage_uri, *, is_production, flask_env):
         pass
     return uri
 
+MAX_TRUSTED_PROXY_HOPS = 3
+
+
+def leer_trusted_proxy_hops(env, *, is_production):
+    """Cuántos proxies de confianza hay delante de la app (0 a 3).
+
+    Sin la variable (o vacía) vale 1 en producción, donde Railway pone un proxy
+    delante, y 0 en el resto de entornos.
+    """
+    crudo = env.get('TRUSTED_PROXY_HOPS')
+    if crudo is None or not str(crudo).strip():
+        return 1 if is_production else 0
+    texto = str(crudo).strip()
+    if not (texto.isascii() and texto.isdigit()) or int(texto) > MAX_TRUSTED_PROXY_HOPS:
+        raise RuntimeError("TRUSTED_PROXY_HOPS debe ser un entero entre 0 y 3")
+    return int(texto)
+
+
+def aplicar_proxy_fix(target_app, hops):
+    """Hace que ``request.remote_addr`` sea la IP real del cliente detrás de ``hops`` proxies.
+
+    Solo se confía en ``X-Forwarded-For``: se toma la entrada que añadió el proxy de
+    confianza (la última con ``hops=1``); lo anterior lo puede inventar el cliente.
+    Con ``hops=0`` no se instala nada y la cabecera se ignora.
+    """
+    if hops <= 0:
+        return
+    target_app.wsgi_app = ProxyFix(
+        target_app.wsgi_app, x_for=hops, x_proto=0, x_host=0, x_port=0, x_prefix=0
+    )
+
+
+def registrar_swagger(target_app, *, is_production):
+    """Publica la documentación de la API (Flasgger) solo fuera de producción."""
+    if is_production:
+        return
+    swagger.init_app(target_app)
+
+
 # Validar configuraciones críticas al arranque (SEG-01, SEG-02, SEG-07)
 db_url = os.environ.get('DATABASE_URL')
 if not db_url:
@@ -110,7 +150,12 @@ if not jwt_secret or len(jwt_secret) < 32:
 if IS_PRODUCTION and os.environ.get('FLASK_DEBUG') == '1':
     raise RuntimeError("No se permite ejecutar en modo DEBUG (FLASK_DEBUG=1) en producción (SEG-07)")
 
+TRUSTED_PROXY_HOPS = leer_trusted_proxy_hops(os.environ, is_production=IS_PRODUCTION)
+
 app = Flask(__name__)
+# IP real del cliente para el limiter y los logs (Railway pone un proxy delante)
+aplicar_proxy_fix(app, TRUSTED_PROXY_HOPS)
+logger.info("Proxies de confianza (TRUSTED_PROXY_HOPS): %s", TRUSTED_PROXY_HOPS)
 
 # Configuración de CORS (SEG-06)
 raw_origins = os.environ.get('ALLOWED_ORIGINS', '')
@@ -182,6 +227,9 @@ app.config['RATELIMIT_IN_MEMORY_FALLBACK_ENABLED'] = False
 app.config['RATELIMIT_IN_MEMORY_FALLBACK'] = None
 if FLASK_ENV == 'testing':
     app.config['RATELIMIT_ENABLED'] = False
+
+# Bloqueo de /auth por cuenta tras intentos fallidos (services/login_lockout.py)
+app.config['BLOQUEO_LOGIN_ACTIVO'] = FLASK_ENV != 'testing'
 
 # Topes de volumen para respuestas masivas de ventas
 app.config['MAX_VENTAS_ALL'] = _leer_limite_ventas('MAX_VENTAS_ALL', 1000)
@@ -383,7 +431,7 @@ def config_info():
 # Registrar Recursos con Contexto
 with app.app_context():
     init_resources(api, limiter=limiter)
-    swagger.init_app(app)
+    registrar_swagger(app, is_production=IS_PRODUCTION)
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))

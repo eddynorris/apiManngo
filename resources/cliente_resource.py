@@ -199,6 +199,7 @@ class ClienteResource(Resource):
 
 class ClienteExportResource(Resource):
     @jwt_required()
+    @rol_requerido('admin', 'gerente')
     @handle_db_errors
     def get(self):
         """
@@ -682,6 +683,7 @@ class ClienteProyeccionResource(Resource):
 
 class ClienteProyeccionExportResource(Resource):
     @jwt_required()
+    @rol_requerido('admin', 'gerente')
     @handle_db_errors
     def get(self):
         """

@@ -1,5 +1,6 @@
 import unittest
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from flask import Flask
@@ -14,9 +15,18 @@ from resources.reporte_financiero_resource import (
 class TestDepositos(unittest.TestCase):
     def setUp(self):
         self.app = Flask(__name__)
-        patcher = patch('flask_jwt_extended.view_decorators.verify_jwt_in_request', lambda *args, **kwargs: None)
-        self.addCleanup(patcher.stop)
-        patcher.start()
+        admin = SimpleNamespace(id=1, username='admin', rol='admin')
+        patchers = (
+            patch(
+                'flask_jwt_extended.view_decorators.verify_jwt_in_request',
+                lambda *args, **kwargs: None,
+            ),
+            patch('common.verify_jwt_in_request', lambda *args, **kwargs: None),
+            patch('common.obtener_usuario_actual', return_value=admin),
+        )
+        for patcher in patchers:
+            self.addCleanup(patcher.stop)
+            patcher.start()
 
     @patch('resources.reporte_financiero_resource.db')
     def test_resumen_financiero_depositado_total(self, mock_db):
