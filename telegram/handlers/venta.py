@@ -397,7 +397,8 @@ class VentaHandler:
             monto_pago=monto_pago,
             metodo_pago=metodo_pago,
             monto_gasto=monto_gasto,
-            permitir_stock_negativo=False  # A24: misma política que la API y las ventas por lote
+            permitir_stock_negativo=False,  # A24: misma política que la API y las ventas por lote
+            actor_id=user.id
         )
         db.session.commit()
 
@@ -495,6 +496,7 @@ class VentaHandler:
 
         # Almacén por defecto
         user_almacen_id, user_almacen_nombre, is_almacen_explicit = resolver_almacen_fn(user, original_text)
+        almacenes_usuario = {a.id for a in almacenes_permitidos(user)}
 
         for v in ventas_raw:
             cliente_nombre = v.get("cliente_nombre")
@@ -510,7 +512,11 @@ class VentaHandler:
             # Resolver Almacén
             almacen_id = user_almacen_id
             almacen_nombre = user_almacen_nombre
-            if not is_almacen_explicit and cliente and cliente.almacen_preferido_id:
+            if (
+                not is_almacen_explicit
+                and cliente
+                and cliente.almacen_preferido_id in almacenes_usuario
+            ):
                 almacen_preferido = Almacen.query.get(cliente.almacen_preferido_id)
                 if almacen_preferido:
                     almacen_id = almacen_preferido.id
@@ -665,7 +671,8 @@ class VentaHandler:
                 monto_pago=Decimal("0"),
                 metodo_pago="efectivo",
                 monto_gasto=Decimal("0"),
-                permitir_stock_negativo=False
+                permitir_stock_negativo=False,
+                actor_id=user.id
             )
 
             items_desc = ", ".join(f"{it['cantidad']}x {it.get('presentacion_nombre', 'item')} (a S/ {float(it.get('precio_unitario', 0)):.2f} c/u)" for it in items)
