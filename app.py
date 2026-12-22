@@ -13,6 +13,7 @@ from flask_restful import Api
 from flask_talisman import Talisman
 
 from scripts.offline_test_env import should_skip_dotenv, validate_testing_database_url
+from utils.log_redaccion import instalar as instalar_redaccion_logs
 
 # Cargar variables de entorno ANTES de importar extensiones
 # Esto es crítico para que extensiones.py pueda leer las variables
@@ -35,6 +36,8 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
+# Ningún log debe llevar el token del bot ni los secretos del webhook de Telegram.
+instalar_redaccion_logs()
 logger = logging.getLogger(__name__)
 
 # Verificar entorno

@@ -6,13 +6,17 @@ from logging.handlers import RotatingFileHandler
 
 from flask import has_request_context, request
 
+from utils.log_redaccion import instalar as instalar_redaccion
+from utils.log_redaccion import redactar
+
 
 class RequestFormatter(logging.Formatter):
     """Formateador personalizado que incluye información de solicitud HTTP"""
 
     def format(self, record):
         if has_request_context():
-            record.url = request.url
+            # La URL se añade después de crear el registro: se redacta aquí (ruta del webhook).
+            record.url = redactar(request.url)
             record.remote_addr = request.remote_addr
             record.method = request.method
             # Añadir user_id de JWT si está disponible
@@ -43,6 +47,7 @@ def _get_environment(app):
 
 def setup_logging(app):
     """Configura el sistema de logging para la aplicación"""
+    instalar_redaccion()
 
     # Determinar nivel de log según entorno
     log_level_name = os.environ.get('LOG_LEVEL', 'INFO').upper()
