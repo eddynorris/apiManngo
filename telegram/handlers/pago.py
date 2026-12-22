@@ -5,26 +5,74 @@ from decimal import Decimal
 from sqlalchemy import func
 
 from extensions import db
-from models import Almacen, Cliente, Gasto, Inventario, Movimiento, Pago
+from models import Almacen, Cliente, Gasto, Inventario, Movimiento, Pago, Venta
+from services.authorization import (
+    autorizar_almacen,
+    autorizar_pago,
+    autorizar_venta_para_pago,
+    es_admin,
+)
+from services.money import monto_decimal_positivo
 from services.pago_service import PagoService
 from services.telegram_service import telegram_service
+from telegram.ui import escape_html
 
 logger = logging.getLogger(__name__)
+
+
+_CENTIMO = Decimal("0.01")
+
+
+def _monto_valido(valor):
+    """Monto en soles, positivo y con dos decimales como máximo; ``None`` si no vale.
+
+    Tolera el ruido de los ``float`` (el contexto de Telegram guarda los montos así),
+    pero no redondea un monto dictado con más de dos decimales.
+    """
+    try:
+        monto = monto_decimal_positivo(valor)
+    except ValueError:
+        return None
+    redondeado = monto.quantize(_CENTIMO)
+    if abs(monto - redondeado) > Decimal("0.000001"):
+        return None
+    return redondeado
+
+
+def _pendiente_deposito(pago):
+    """Monto de un pago en efectivo que aún no se depositó."""
+    return Decimal(str(pago.monto)) - Decimal(str(pago.monto_depositado or 0))
+
+
+def _query_pagos_efectivo_pendientes(user):
+    """Pagos en efectivo con algo sin depositar que el usuario puede operar.
+
+    ``admin`` ve todos; los demás, solo los que registraron ellos mismos sobre
+    ventas de su almacén (la misma regla de ``autorizar_pago``).
+    """
+    pendiente = Pago.monto - func.coalesce(Pago.monto_depositado, 0)
+    query = Pago.query.filter(Pago.metodo_pago == 'efectivo', pendiente > 0)
+    if not es_admin(user):
+        query = query.join(Venta).filter(
+            Pago.usuario_id == user.id,
+            Venta.almacen_id == user.almacen_id,
+        )
+    return query
 
 class PagoHandler:
     @staticmethod
     def prepare_pago(chat_id, user, args, resolver_almacen_fn):
         cliente_nombre = args.get("cliente_nombre")
-        monto = args.get("monto")
+        monto_raw = args.get("monto")
         metodo_pago = args.get("metodo_pago", "efectivo")
         referencia = args.get("referencia")
 
-        if not monto:
+        monto = _monto_valido(monto_raw)
+        if monto is None:
             telegram_service.send_message(chat_id, "❌ Error: No se pudo interpretar el monto del pago.")
             return
 
         cliente = None
-        warnings = []
         if cliente_nombre:
             cliente = Cliente.query.filter(Cliente.nombre.ilike(f"%{cliente_nombre}%")).first()
             if not cliente:
@@ -37,9 +85,33 @@ class PagoHandler:
             telegram_service.send_message(chat_id, "❌ Error: Debes especificar un cliente válido con deuda para registrar el pago.")
             return
 
-        saldo = float(cliente.saldo_pendiente)
-        if saldo <= 0:
-            warnings.append(f"⚠️ El cliente {cliente.nombre} no tiene deudas pendientes en el sistema.")
+        # Solo las ventas con saldo que el usuario puede cobrar (S2a).
+        ventas_query = Venta.query.filter(
+            Venta.cliente_id == cliente.id,
+            Venta.estado_pago.in_(['pendiente', 'parcial'])
+        )
+        if not es_admin(user):
+            ventas_query = ventas_query.filter(Venta.almacen_id == user.almacen_id)
+        deuda = Decimal("0")
+        for venta in ventas_query.all():
+            saldo_venta = Decimal(str(venta.saldo_pendiente))
+            if saldo_venta > 0:
+                deuda += saldo_venta
+
+        cliente_nombre_html = escape_html(cliente.nombre)
+        if deuda <= 0:
+            telegram_service.send_message(
+                chat_id,
+                f"❌ {cliente_nombre_html} no tiene deudas pendientes que puedas cobrar."
+            )
+            return
+        if monto > deuda:
+            telegram_service.send_message(
+                chat_id,
+                f"❌ El pago de S/ {monto:.2f} supera la deuda de "
+                f"{cliente_nombre_html}: S/ {deuda:.2f}."
+            )
+            return
 
         fecha = args.get("fecha")
         context_data = {
@@ -49,25 +121,22 @@ class PagoHandler:
             "monto": float(monto),
             "metodo_pago": metodo_pago,
             "referencia": referencia,
-            "saldo_pendiente": saldo,
+            "saldo_pendiente": float(deuda),
             "fecha": fecha
         }
         user.telegram_context = context_data
         db.session.commit()
 
-        warnings_txt = "\n".join(warnings) if warnings else ""
         fecha_txt = f"📅 <b>Fecha:</b> {fecha}\n" if fecha else ""
         card = (
             f"📋 <b>Confirmar Pago / Abono de Cliente</b>\n\n"
-            f"👤 <b>Cliente:</b> {cliente.nombre}\n"
-            f"💵 <b>Monto Acreditar:</b> S/ {float(monto):.2f}\n"
+            f"👤 <b>Cliente:</b> {cliente_nombre_html}\n"
+            f"💵 <b>Monto Acreditar:</b> S/ {monto:.2f}\n"
             f"💳 <b>Método:</b> {metodo_pago.upper()}\n"
             f"🔖 <b>Referencia:</b> {referencia or 'Sin referencia'}\n"
-            f"📉 <b>Deuda Actual:</b> S/ {saldo:.2f}\n"
+            f"📉 <b>Deuda Actual:</b> S/ {deuda:.2f}\n"
             f"{fecha_txt}\n"
         )
-        if warnings_txt:
-            card += f"{warnings_txt}\n\n"
 
         card += "¿Confirmas el ingreso de este pago en la cuenta del cliente?"
 
@@ -84,7 +153,9 @@ class PagoHandler:
     @staticmethod
     def execute_pago(chat_id, user, context, message_id):
         cliente_id = context["cliente_id"]
-        monto = Decimal(str(context["monto"]))
+        monto = _monto_valido(context.get("monto"))
+        if monto is None:
+            raise ValueError("El monto del pago no es válido. Vuelve a dictarlo.")
         metodo_pago = context["metodo_pago"]
         referencia = context["referencia"]
 
@@ -92,20 +163,38 @@ class PagoHandler:
         from utils.date_parser import parse_telegram_date
         fecha_pago = parse_telegram_date(fecha_str)
 
-        from models import Venta
-        ventas_pendientes = Venta.query.filter(
+        ventas_query = Venta.query.filter(
             Venta.cliente_id == cliente_id,
             Venta.estado_pago.in_(['pendiente', 'parcial'])
-        ).order_by(Venta.fecha.asc()).all()
+        )
+        if not es_admin(user):
+            ventas_query = ventas_query.filter(Venta.almacen_id == user.almacen_id)
+        ventas_pendientes = ventas_query.order_by(Venta.fecha.asc(), Venta.id.asc()).all()
+
+        # Bloquear y releer las ventas antes de repartir el pago (S2d).
+        ventas_bloqueadas = PagoService._lock_ventas([v.id for v in ventas_pendientes])
+        ventas_ordenadas = sorted(
+            ventas_bloqueadas.values(),
+            key=lambda venta: (venta.fecha is None, venta.fecha or datetime.min, venta.id),
+        )
+
+        saldos = {}
+        for venta in ventas_ordenadas:
+            autorizar_venta_para_pago(user.id, venta)
+            saldos[venta.id] = Decimal(str(venta.total)) - PagoService._total_pagado(venta.id)
+        deuda_total = sum((saldo for saldo in saldos.values() if saldo > 0), Decimal("0"))
+
+        if monto > deuda_total + Decimal("0.001"):
+            raise ValueError("La deuda del cliente cambió. Vuelve a dictar el pago.")
 
         monto_restante = monto
         pagos_registrados = []
 
-        for venta in ventas_pendientes:
+        for venta in ventas_ordenadas:
             if monto_restante <= 0:
                 break
 
-            saldo_v = venta.saldo_pendiente
+            saldo_v = saldos[venta.id]
             if saldo_v <= 0:
                 continue
 
@@ -118,13 +207,16 @@ class PagoHandler:
                 metodo_pago=metodo_pago,
                 referencia=referencia
             )
-            PagoService.create_pago(nuevo_pago, None, user.id)
+            PagoService.create_pago(nuevo_pago, None, user.id, actor_id=user.id)
             monto_restante -= monto_aplicar
             pagos_registrados.append(f"• Venta #{venta.id}: S/ {monto_aplicar:.2f}")
 
+        if monto_restante > 0:
+            raise ValueError("La deuda del cliente cambió. Vuelve a dictar el pago.")
+
         db.session.commit()
         detalles_txt = "\n".join(pagos_registrados) if pagos_registrados else "No se encontraron ventas pendientes. El saldo fue registrado."
-        telegram_service.edit_message(chat_id, message_id, f"✅ <b>¡Pago registrado con éxito!</b>\n\n<b>Cliente:</b> {context['cliente_nombre']}\n<b>Monto Total:</b> S/ {monto:.2f}\n<b>Distribución:</b>\n{detalles_txt}")
+        telegram_service.edit_message(chat_id, message_id, f"✅ <b>¡Pago registrado con éxito!</b>\n\n<b>Cliente:</b> {escape_html(context['cliente_nombre'])}\n<b>Monto Total:</b> S/ {monto:.2f}\n<b>Distribución:</b>\n{detalles_txt}")
 
     @staticmethod
     def prepare_gasto(chat_id, user, args, original_text, resolver_almacen_fn):
@@ -234,11 +326,28 @@ class PagoHandler:
 
     @staticmethod
     def prepare_deposito(chat_id, user, args):
-        monto_depositado = args.get("monto_depositado")
+        monto_raw = args.get("monto_depositado")
         referencia = args.get("referencia")
 
-        if not monto_depositado:
+        monto_depositado = _monto_valido(monto_raw)
+        if monto_depositado is None:
             telegram_service.send_message(chat_id, "❌ Error: No se pudo interpretar el monto del depósito.")
+            return
+
+        pagos_pendientes = _query_pagos_efectivo_pendientes(user).all()
+        total_pendiente = sum(
+            (_pendiente_deposito(pago) for pago in pagos_pendientes), Decimal("0")
+        )
+
+        if total_pendiente <= 0:
+            telegram_service.send_message(chat_id, "❌ No hay efectivo pendiente de depósito.")
+            return
+        if monto_depositado > total_pendiente:
+            telegram_service.send_message(
+                chat_id,
+                f"❌ El depósito de S/ {monto_depositado:.2f} supera el efectivo pendiente: "
+                f"S/ {total_pendiente:.2f}."
+            )
             return
 
         context_data = {
@@ -252,6 +361,7 @@ class PagoHandler:
         card = (
             f"📋 <b>Confirmar Depósito en Banco</b>\n\n"
             f"💰 Monto Depósito: S/ {monto_depositado:.2f}\n"
+            f"💵 Efectivo pendiente: S/ {total_pendiente:.2f}\n"
             f"🔑 Referencia Bancaria: {referencia if referencia else 'Ninguna'}\n\n"
             f"¿Confirmas que depositaste esta cantidad?"
         )
@@ -268,39 +378,52 @@ class PagoHandler:
 
     @staticmethod
     def execute_deposito(chat_id, user, context, message_id):
-        monto_depositado = Decimal(str(context["monto_depositado"]))
+        monto_depositado = _monto_valido(context.get("monto_depositado"))
+        if monto_depositado is None:
+            raise ValueError("El monto del depósito no es válido. Vuelve a dictarlo.")
         referencia = context["referencia"]
 
-        # Buscar pagos en efectivo o no depositados (depositado = False)
-        pagos_pendientes = Pago.query.filter(
-            Pago.depositado == False,
-            Pago.metodo_pago == 'efectivo'
-        ).order_by(Pago.fecha.asc()).all()
+        candidatos = _query_pagos_efectivo_pendientes(user).all()
+        PagoService._lock_ventas([pago.venta_id for pago in candidatos])
+        pagos_bloqueados = PagoService._lock_pagos([pago.id for pago in candidatos])
 
-        if not pagos_pendientes:
-            raise ValueError("No se encontraron pagos en efectivo pendientes de depósito en el sistema.")
+        pagos_pendientes = []
+        for pago in pagos_bloqueados.values():
+            autorizar_pago(user.id, pago)
+            pendiente = _pendiente_deposito(pago)
+            if pago.metodo_pago == 'efectivo' and pendiente > 0:
+                pagos_pendientes.append((pendiente, pago))
+        pagos_pendientes.sort(
+            key=lambda par: (par[1].fecha is None, par[1].fecha or datetime.min, par[1].id)
+        )
+
+        total_pendiente = sum((pendiente for pendiente, _ in pagos_pendientes), Decimal("0"))
+        if total_pendiente <= 0 or monto_depositado > total_pendiente + Decimal("0.001"):
+            raise ValueError("El efectivo pendiente cambió. Vuelve a dictar el depósito.")
 
         monto_restante = monto_depositado
         fecha_deposito = datetime.now()
         pagos_afectados = []
 
-        for pago in pagos_pendientes:
+        for pendiente, pago in pagos_pendientes:
             if monto_restante <= 0:
                 break
 
-            saldo_deposito_pendiente = pago.monto - (pago.monto_depositado or Decimal("0"))
-            if saldo_deposito_pendiente <= 0:
-                continue
-
-            abono_deposito = min(monto_restante, saldo_deposito_pendiente)
-            pago.monto_depositado = (pago.monto_depositado or Decimal("0")) + abono_deposito
+            abono_deposito = min(monto_restante, pendiente)
+            pago.monto_depositado = Decimal(str(pago.monto_depositado or 0)) + abono_deposito
             pago.depositado = True
             pago.fecha_deposito = fecha_deposito
             if referencia:
-                pago.referencia = f"{pago.referencia or ''} | Dep: {referencia}".strip(" | ")  # noqa: B005
+                # Un pago liquidado en varios depósitos conserva su referencia original y la del
+                # último depósito; la columna admite 50 caracteres.
+                base = (pago.referencia or "").split(" | Dep: ")[0]
+                pago.referencia = f"{base} | Dep: {referencia}".strip(" | ")[:50]  # noqa: B005
 
             pagos_afectados.append(f"• Depósito de S/ {abono_deposito:.2f} (de Pago #{pago.id})")
             monto_restante -= abono_deposito
+
+        if monto_restante > 0:
+            raise ValueError("El efectivo pendiente cambió. Vuelve a dictar el depósito.")
 
         db.session.commit()
 
@@ -396,6 +519,8 @@ class PagoHandler:
         total_gasto = Decimal(str(context.get("total_gasto", 0)))
         fecha_operacion = datetime.now()
 
+        autorizar_almacen(user.id, almacen_id)
+
         gasto_id = None
         if total_gasto > 0:
             nuevo_gasto = Gasto(
@@ -415,7 +540,7 @@ class PagoHandler:
             prod_id = item["producto_id"]
             cantidad = Decimal(str(item["cantidad"]))
 
-            inv = Inventario.query.filter_by(almacen_id=almacen_id, presentacion_id=prod_id, lote_id=None).first()
+            inv = Inventario.query.filter_by(almacen_id=almacen_id, presentacion_id=prod_id, lote_id=None).with_for_update().first()
             if inv:
                 inv.cantidad += cantidad
                 inv.ultima_actualizacion = fecha_operacion

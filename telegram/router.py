@@ -1,8 +1,11 @@
 import copy
+import html
 import logging
 import re
 import uuid
 from datetime import date, timedelta
+
+from werkzeug.exceptions import Forbidden
 
 from extensions import db
 from models import Almacen, Cliente, Conductor, GuiaRemision, Users, Vehiculo
@@ -10,6 +13,7 @@ from services import guia_service
 from services.authorization import autorizar_almacen
 from services.gemini_service import gemini_service
 from services.money import monto_decimal_positivo
+from services.pago_service import PagoValidationError
 from services.recordatorio_service import marcar_contactado
 from services.telegram_service import telegram_service
 from telegram import ui
@@ -109,6 +113,12 @@ def format_user_friendly_error(e: Exception) -> str:
     err_str = str(e)
     logger.error(f"Excepción en bot de Telegram: {e}", exc_info=True)
 
+    # 0. Permisos y validaciones de negocio con mensaje propio
+    if isinstance(e, Forbidden):
+        return "⛔ <b>Sin permiso:</b> no puedes operar en ese almacén."
+    if isinstance(e, PagoValidationError):
+        return f"❌ <b>Atención:</b> {html.escape(err_str, quote=False)}"
+
     # 1. Violaciones de restricción de stock / Check constraints de DB
     if "inventario_cantidad_check" in err_str or "violates check constraint" in err_str or ("inventario" in err_str.lower() and "check" in err_str.lower()):
         return "❌ <b>Operación no realizada:</b> Stock insuficiente en el almacén para cubrir la cantidad solicitada."
@@ -120,7 +130,7 @@ def format_user_friendly_error(e: Exception) -> str:
     # 2. Excepciones conocidas de validación
     err_type = type(e).__name__
     if err_type in ["VentaValidationError", "ProduccionValidationError", "StockInsuficienteError", "ValueError"]:
-        return f"❌ <b>Atención:</b> {err_str}"
+        return f"❌ <b>Atención:</b> {html.escape(err_str, quote=False)}"
 
     # 3. Errores inesperados: no exponer SQL ni stacktrace al usuario final por seguridad
     error_code = uuid.uuid4().hex[:8].upper()
@@ -839,6 +849,14 @@ class TelegramRouter:
             context = _borrador_actual(user)
             if not context:
                 telegram_service.edit_message(chat_id, message_id, "⚠️ <i>Esta operación expiró o ya fue procesada.</i>")
+                return
+
+            # El botón debe ser el de la operación pendiente: «Confirmar pago» de una tarjeta
+            # vieja no puede ejecutar el depósito que se preparó después.
+            if data.split(":", 1)[1] != context.get("action"):
+                telegram_service.edit_message(
+                    chat_id, message_id, "⚠️ <i>Tarjeta desactualizada: usa la más reciente.</i>"
+                )
                 return
 
             tarjeta_id = _message_id_tarjeta(user)
