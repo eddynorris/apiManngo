@@ -20,7 +20,6 @@ from services import login_lockout
 LOGIN_PATH = "/auth"
 MENSAJE_CREDENCIALES = "Credenciales inválidas"
 MENSAJE_BLOQUEO = "Demasiados intentos fallidos. Intenta nuevamente en 15 minutos."
-MENSAJE_PROXY_HOPS_INVALIDO = "TRUSTED_PROXY_HOPS debe ser un entero entre 0 y 3"
 
 ENDPOINTS_S4 = (
     "/reportes/ventas-presentacion",
@@ -38,8 +37,8 @@ def _auth_headers(client, username, password):
     return {"Authorization": f"Bearer {response.get_json()['access_token']}"}
 
 
-def _app_auth_real_con_proxy_y_limiter(monkeypatch):
-    """Arma una app Flask con el mismo cableado de app.py: ProxyFix + Limiter + init_resources."""
+def _app_auth_real_con_ip_real_y_limiter(monkeypatch):
+    """Arma una app Flask con el mismo cableado de app.py: aplicar_ip_real + Limiter + init_resources."""
     monkeypatch.setenv("DEFAULT_RATE_LIMIT", "200 per day;50 per hour")
     prueba = Flask(__name__)
     prueba.config.update(
@@ -53,7 +52,7 @@ def _app_auth_real_con_proxy_y_limiter(monkeypatch):
         RATELIMIT_IN_MEMORY_FALLBACK=None,
         BLOQUEO_LOGIN_ACTIVO=False,
     )
-    app_module.aplicar_proxy_fix(prueba, 1)
+    app_module.aplicar_ip_real(prueba, is_production=True)
     JWTManager(prueba)
     limiter = crear_limiter(prueba)
     api = Api(prueba)
@@ -79,8 +78,8 @@ def bloqueo_login_activo(monkeypatch):
 
 
 def test_bug_s1_auth_real_no_aplica_limite_10_por_minuto_por_ip(monkeypatch):
-    """S1: el /auth real cableado con init_resources debe limitar a 10/minute por IP real."""
-    prueba = _app_auth_real_con_proxy_y_limiter(monkeypatch)
+    """S1: el /auth real cableado con init_resources debe limitar a 10/minute por IP real (X-Real-IP)."""
+    prueba = _app_auth_real_con_ip_real_y_limiter(monkeypatch)
     client = prueba.test_client()
     proxy = {"REMOTE_ADDR": "10.0.0.1"}
 
@@ -88,7 +87,7 @@ def test_bug_s1_auth_real_no_aplica_limite_10_por_minuto_por_ip(monkeypatch):
         resp = client.post(
             LOGIN_PATH,
             json={"username": "", "password": "x"},
-            headers={"X-Forwarded-For": "198.51.100.10"},
+            headers={"X-Real-IP": "198.51.100.10"},
             environ_base=proxy,
         )
         assert resp.status_code != 429
@@ -96,23 +95,32 @@ def test_bug_s1_auth_real_no_aplica_limite_10_por_minuto_por_ip(monkeypatch):
     resp_11 = client.post(
         LOGIN_PATH,
         json={"username": "", "password": "x"},
-        headers={"X-Forwarded-For": "198.51.100.10"},
+        headers={"X-Real-IP": "198.51.100.10"},
         environ_base=proxy,
     )
     assert resp_11.status_code == 429
 
+    # Cambiar X-Forwarded-For no evade el límite de 10/minute en /auth.
+    resp_con_xff = client.post(
+        LOGIN_PATH,
+        json={"username": "", "password": "x"},
+        headers={"X-Real-IP": "198.51.100.10", "X-Forwarded-For": "203.0.113.99"},
+        environ_base=proxy,
+    )
+    assert resp_con_xff.status_code == 429
+
     resp_otra_ip = client.post(
         LOGIN_PATH,
         json={"username": "", "password": "x"},
-        headers={"X-Forwarded-For": "203.0.113.20"},
+        headers={"X-Real-IP": "203.0.113.20"},
         environ_base=proxy,
     )
     assert resp_otra_ip.status_code != 429
 
 
 def test_bug_s1_auth_con_jwt_valido_sigue_contando_por_ip_real(monkeypatch):
-    """S1: el límite de /auth debe contarse por IP real incluso si el cliente envía un JWT válido."""
-    prueba = _app_auth_real_con_proxy_y_limiter(monkeypatch)
+    """S1: el límite de /auth debe contarse por IP real (X-Real-IP) incluso con un JWT válido."""
+    prueba = _app_auth_real_con_ip_real_y_limiter(monkeypatch)
     with prueba.app_context():
         token = create_access_token(identity="99")
 
@@ -123,7 +131,7 @@ def test_bug_s1_auth_con_jwt_valido_sigue_contando_por_ip_real(monkeypatch):
         resp = client.post(
             LOGIN_PATH,
             json={"username": "", "password": "x"},
-            headers={"X-Forwarded-For": "198.51.100.50"},
+            headers={"X-Real-IP": "198.51.100.50"},
             environ_base=proxy,
         )
         assert resp.status_code != 429
@@ -133,7 +141,7 @@ def test_bug_s1_auth_con_jwt_valido_sigue_contando_por_ip_real(monkeypatch):
         LOGIN_PATH,
         json={"username": "", "password": "x"},
         headers={
-            "X-Forwarded-For": "198.51.100.50",
+            "X-Real-IP": "198.51.100.50",
             "Authorization": f"Bearer {token}",
         },
         environ_base=proxy,
@@ -145,7 +153,7 @@ def test_bug_s1_auth_con_jwt_valido_sigue_contando_por_ip_real(monkeypatch):
         LOGIN_PATH,
         json={"username": "", "password": "x"},
         headers={
-            "X-Forwarded-For": "203.0.113.60",
+            "X-Real-IP": "203.0.113.60",
             "Authorization": f"Bearer {token}",
         },
         environ_base=proxy,
@@ -219,71 +227,153 @@ def test_bug_s2_s3_username_null_o_json_escalar_devuelve_500_en_vez_de_400(test_
 # ---------------------------------------------------------------------------
 
 
-def test_s1_leer_trusted_proxy_hops_rechaza_signos_decimales_no_ascii_y_booleans():
-    """S1: valores con +, -, decimales, guion bajo, espacios internos, no-ASCII o bool impiden arrancar."""
-    invalidos = ("+1", "+0", "-0", "1.0", "1.5", "1_0", "1 2", "١", "２", "²", "999999", True, False)
-    for invalido in invalidos:
-        for is_prod in (False, True):
-            with pytest.raises(RuntimeError) as exc_info:
-                app_module.leer_trusted_proxy_hops(
-                    {"TRUSTED_PROXY_HOPS": invalido}, is_production=is_prod
-                )
-            assert str(exc_info.value) == MENSAJE_PROXY_HOPS_INVALIDO
+def test_s1_dos_cabeceras_x_real_ip_caen_a_remote_addr():
+    """S1: dos cabeceras X-Real-IP en la misma petición no son una única IP válida y caen a REMOTE_ADDR."""
+    prueba = Flask(__name__)
+    app_module.aplicar_ip_real(prueba, is_production=True)
 
-    assert app_module.leer_trusted_proxy_hops({"TRUSTED_PROXY_HOPS": " 2 "}, is_production=False) == 2
-    assert app_module.leer_trusted_proxy_hops({"TRUSTED_PROXY_HOPS": "   "}, is_production=True) == 1
-    assert app_module.leer_trusted_proxy_hops({"TRUSTED_PROXY_HOPS": ""}, is_production=False) == 0
-
-
-def test_s1_proxy_fix_varias_cabeceras_ipv6_ausente_vacia_y_multi_hop():
-    """S1: ProxyFix maneja varias cabeceras XFF, IPv6, valores vacíos/ausentes y hops=2."""
-    app_uno = Flask(__name__)
-    app_module.aplicar_proxy_fix(app_uno, 1)
-
-    @app_uno.route("/ip")
-    def ip_uno():
+    @prueba.route("/ip")
+    def ip():
         return {"remote_addr": request.remote_addr, "limiter_ip": get_remote_address()}
 
-    c1 = app_uno.test_client()
+    client = prueba.test_client()
     proxy = {"REMOTE_ADDR": "10.0.0.1"}
 
-    # Múltiples cabeceras X-Forwarded-For: prevalece la última (añadida por el proxy de confianza).
-    r_multi = c1.get(
-        "/ip",
-        headers=[("X-Forwarded-For", "1.2.3.4"), ("X-Forwarded-For", "5.6.7.8")],
-        environ_base=proxy,
+    casos_duplicados = (
+        [("X-Real-IP", "5.6.7.8"), ("X-Real-IP", "9.9.9.9")],
+        [("X-Real-IP", "5.6.7.8"), ("X-Real-IP", "5.6.7.8")],
+        [("X-Real-IP", "5.6.7.8"), ("x-real-ip", "9.9.9.9")],
+        [("X-Real-IP", "2001:db8::1"), ("X-Real-IP", "2001:db8::2")],
     )
-    assert r_multi.get_json() == {"remote_addr": "5.6.7.8", "limiter_ip": "5.6.7.8"}
+    for headers in casos_duplicados:
+        resp = client.get("/ip", headers=headers, environ_base=proxy)
+        assert resp.status_code == 200
+        assert resp.get_json() == {"remote_addr": "10.0.0.1", "limiter_ip": "10.0.0.1"}
 
-    # IPv6 real detrás de IP falsificada.
-    r_ipv6 = c1.get(
-        "/ip",
-        headers={"X-Forwarded-For": "1.2.3.4, 2001:db8::1"},
-        environ_base=proxy,
+
+def test_s1_ipv6_variantes_validas_invalidas_y_limite_por_ip(monkeypatch):
+    """S1: IPv6 canónicas válidas, formatos IPv6/puerto/CIDR inválidos, fallback IPv6 y limiter."""
+    monkeypatch.setenv("DEFAULT_RATE_LIMIT", "2 per minute")
+    prueba = Flask(__name__)
+    prueba.config.update(
+        RATELIMIT_ENABLED=True,
+        RATELIMIT_STORAGE_URI="memory://",
+        RATELIMIT_STRATEGY="fixed-window",
+        RATELIMIT_SWALLOW_ERRORS=False,
+        RATELIMIT_IN_MEMORY_FALLBACK_ENABLED=False,
+        RATELIMIT_IN_MEMORY_FALLBACK=None,
     )
-    assert r_ipv6.get_json() == {"remote_addr": "2001:db8::1", "limiter_ip": "2001:db8::1"}
+    app_module.aplicar_ip_real(prueba, is_production=True)
+    limiter = crear_limiter(prueba)
 
-    # Cabecera ausente, vacía, solo espacios o solo comas cae a REMOTE_ADDR.
-    for hdrs in ({}, {"X-Forwarded-For": ""}, {"X-Forwarded-For": "   "}, {"X-Forwarded-For": ", ,"}):
-        r_fallback = c1.get("/ip", headers=hdrs, environ_base=proxy)
-        assert r_fallback.get_json() == {"remote_addr": "10.0.0.1", "limiter_ip": "10.0.0.1"}
-
-    # hops=2: toma la penúltima con 3 entradas y cae a REMOTE_ADDR si faltan saltos.
-    app_dos = Flask(__name__)
-    app_module.aplicar_proxy_fix(app_dos, 2)
-
-    @app_dos.route("/ip")
-    def ip_dos():
+    @prueba.route("/ip")
+    @limiter.exempt
+    def ip():
         return {"remote_addr": request.remote_addr, "limiter_ip": get_remote_address()}
 
-    c2 = app_dos.test_client()
-    r_2_ok = c2.get(
-        "/ip", headers={"X-Forwarded-For": "9.9.9.9, 1.1.1.1, 2.2.2.2"}, environ_base=proxy
-    )
-    assert r_2_ok.get_json() == {"remote_addr": "1.1.1.1", "limiter_ip": "1.1.1.1"}
+    @prueba.route("/publico")
+    def publico():
+        return {"ok": True}, 200
 
-    r_2_corto = c2.get("/ip", headers={"X-Forwarded-For": "2.2.2.2"}, environ_base=proxy)
-    assert r_2_corto.get_json() == {"remote_addr": "10.0.0.1", "limiter_ip": "10.0.0.1"}
+    client = prueba.test_client()
+    proxy = {"REMOTE_ADDR": "10.0.0.1"}
+
+    for ipv6_valida in ("::1", "2001:db8:85a3::8a2e:370:7334", "fe80::1"):
+        resp = client.get("/ip", headers={"X-Real-IP": ipv6_valida}, environ_base=proxy)
+        assert resp.status_code == 200
+        assert resp.get_json() == {"remote_addr": ipv6_valida, "limiter_ip": ipv6_valida}
+
+    for invalida in (
+        "[2001:db8::1]",
+        "[2001:db8::1]:443",
+        "2001:db8::1/64",
+        "2001:db8:::1",
+        "5.6.7.8:8080",
+        "5.6.7.8/24",
+    ):
+        resp = client.get("/ip", headers={"X-Real-IP": invalida}, environ_base=proxy)
+        assert resp.status_code == 200
+        assert resp.get_json() == {"remote_addr": "10.0.0.1", "limiter_ip": "10.0.0.1"}
+
+    # Fallback a REMOTE_ADDR IPv6 cuando X-Real-IP es inválida.
+    resp_fallback_v6 = client.get(
+        "/ip", headers={"X-Real-IP": "abc"}, environ_base={"REMOTE_ADDR": "::1"}
+    )
+    assert resp_fallback_v6.status_code == 200
+    assert resp_fallback_v6.get_json() == {"remote_addr": "::1", "limiter_ip": "::1"}
+
+    # Dos clientes IPv6 distintos detrás del mismo proxy tienen contadores separados.
+    for _ in range(2):
+        assert (
+            client.get(
+                "/publico", headers={"X-Real-IP": "2001:db8::1"}, environ_base=proxy
+            ).status_code
+            == 200
+        )
+    assert (
+        client.get(
+            "/publico", headers={"X-Real-IP": "2001:db8::1"}, environ_base=proxy
+        ).status_code
+        == 429
+    )
+    assert (
+        client.get(
+            "/publico",
+            headers={"X-Real-IP": "2001:db8::1", "X-Forwarded-For": "2001:db8::99"},
+            environ_base=proxy,
+        ).status_code
+        == 429
+    )
+    assert (
+        client.get(
+            "/publico", headers={"X-Real-IP": "2001:db8::2"}, environ_base=proxy
+        ).status_code
+        == 200
+    )
+
+
+def test_s1_valores_muy_largos_y_caracteres_raros_caen_a_remote_addr():
+    """S1: valores muy largos, caracteres de control, Unicode o inyecciones caen a REMOTE_ADDR sin fallar."""
+    prueba = Flask(__name__)
+    app_module.aplicar_ip_real(prueba, is_production=True)
+
+    @prueba.route("/ip")
+    def ip():
+        return {"remote_addr": request.remote_addr, "limiter_ip": get_remote_address()}
+
+    client = prueba.test_client()
+    proxy = {"REMOTE_ADDR": "10.0.0.1"}
+
+    valores_header = (
+        "1" * 10_000,
+        "5.6.7.8," * 1000 + "5.6.7.8",
+        " " * 10_000,
+        "5.6.7.8; DROP TABLE users;--",
+        "<script>5.6.7.8</script>",
+        "5.6.7.8 9.9.9.9",
+        "5.6.7.8\t9.9.9.9",
+        "5.6.7",
+        "01.02.03.04",
+    )
+    for valor in valores_header:
+        resp = client.get("/ip", headers={"X-Real-IP": valor}, environ_base=proxy)
+        assert resp.status_code == 200
+        assert resp.get_json() == {"remote_addr": "10.0.0.1", "limiter_ip": "10.0.0.1"}
+
+    valores_environ = (
+        "5.6.7.8\x00",
+        "5.6.7.8\r\nX-Injected: 1",
+        "5.6.7.8\u00e9",
+        "5.6.7.8🔥",
+        "５.６.７.８",
+    )
+    for valor in valores_environ:
+        resp = client.get(
+            "/ip",
+            environ_base={"REMOTE_ADDR": "10.0.0.1", "HTTP_X_REAL_IP": valor},
+        )
+        assert resp.status_code == 200
+        assert resp.get_json() == {"remote_addr": "10.0.0.1", "limiter_ip": "10.0.0.1"}
 
 
 def test_s2_usuarios_con_comodines_literales_y_mayusculas_en_bd(test_client):

@@ -18,7 +18,6 @@ from models import Cliente, Users
 LOGIN_PATH = "/auth"
 MENSAJE_CREDENCIALES = "Credenciales inválidas"
 MENSAJE_BLOQUEO = "Demasiados intentos fallidos. Intenta nuevamente en 15 minutos."
-MENSAJE_PROXY_HOPS_INVALIDO = "TRUSTED_PROXY_HOPS debe ser un entero entre 0 y 3"
 
 ENDPOINTS_S4 = (
     "/reportes/ventas-presentacion",
@@ -125,74 +124,121 @@ def bloqueo_login_activo(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_s1_leer_trusted_proxy_hops_defecto_y_validacion():
-    """S1: valor por defecto según entorno y rechazo de valores fuera de 0..3."""
-    assert app_module.leer_trusted_proxy_hops({}, is_production=True) == 1
-    assert app_module.leer_trusted_proxy_hops({}, is_production=False) == 0
+def _app_echo_ip(*, is_production):
+    prueba = Flask(__name__)
+    wsgi_original = prueba.wsgi_app
+    resultado = app_module.aplicar_ip_real(prueba, is_production=is_production)
+    assert resultado is None
 
-    for esperado in (0, 1, 2, 3):
-        assert (
-            app_module.leer_trusted_proxy_hops(
-                {"TRUSTED_PROXY_HOPS": str(esperado)}, is_production=False
-            )
-            == esperado
-        )
-        assert (
-            app_module.leer_trusted_proxy_hops(
-                {"TRUSTED_PROXY_HOPS": str(esperado)}, is_production=True
-            )
-            == esperado
-        )
-
-    for invalido in ("abc", "-1", "4"):
-        for is_prod in (False, True):
-            with pytest.raises(RuntimeError) as exc_info:
-                app_module.leer_trusted_proxy_hops(
-                    {"TRUSTED_PROXY_HOPS": invalido}, is_production=is_prod
-                )
-            assert str(exc_info.value) == MENSAJE_PROXY_HOPS_INVALIDO
-
-
-def test_s1_aplicar_proxy_fix_resuelve_ip_real_e_ignora_con_cero():
-    """S1: hops=1 toma la última IP de X-Forwarded-For; hops=0 la ignora."""
-    app_uno = Flask(__name__)
-    app_module.aplicar_proxy_fix(app_uno, 1)
-
-    @app_uno.route("/ip")
-    def ip_uno():
+    @prueba.route("/ip")
+    def ip():
         return {"remote_addr": request.remote_addr, "limiter_ip": get_remote_address()}
 
-    resp_uno = app_uno.test_client().get(
+    return prueba, wsgi_original
+
+
+@pytest.mark.parametrize(
+    ("header_value", "esperada"),
+    [
+        ("5.6.7.8", "5.6.7.8"),
+        ("2001:db8::1", "2001:db8::1"),
+        ("  5.6.7.8  ", "5.6.7.8"),
+        ("  2001:db8::1  ", "2001:db8::1"),
+    ],
+)
+def test_s1_produccion_lee_x_real_ip_ipv4_ipv6_y_espacios(header_value, esperada):
+    """S1: en producción, X-Real-IP válida (IPv4/IPv6, con o sin espacios) define la IP del cliente."""
+    prueba, _ = _app_echo_ip(is_production=True)
+    resp = prueba.test_client().get(
         "/ip",
-        headers={"X-Forwarded-For": "1.2.3.4, 5.6.7.8"},
+        headers={"X-Real-IP": header_value},
         environ_base={"REMOTE_ADDR": "10.0.0.1"},
     )
-    assert resp_uno.status_code == 200
-    assert resp_uno.get_json() == {"remote_addr": "5.6.7.8", "limiter_ip": "5.6.7.8"}
+    assert resp.status_code == 200
+    assert resp.get_json() == {"remote_addr": esperada, "limiter_ip": esperada}
 
-    app_cero = Flask(__name__)
-    wsgi_original = app_cero.wsgi_app
-    app_module.aplicar_proxy_fix(app_cero, 0)
-    assert app_cero.wsgi_app == wsgi_original
 
-    @app_cero.route("/ip")
-    def ip_cero():
-        return {"remote_addr": request.remote_addr, "limiter_ip": get_remote_address()}
-
-    resp_cero = app_cero.test_client().get(
+@pytest.mark.parametrize(
+    "header_value",
+    [None, "", "   ", "abc", "999.1.1.1", "1.2.3.4, 5.6.7.8"],
+)
+def test_s1_produccion_cae_a_remote_addr_si_x_real_ip_falta_o_es_invalida(header_value):
+    """S1: en producción, si X-Real-IP falta, está vacía o no es una única IP válida, usa REMOTE_ADDR."""
+    prueba, _ = _app_echo_ip(is_production=True)
+    headers = {} if header_value is None else {"X-Real-IP": header_value}
+    resp = prueba.test_client().get(
         "/ip",
-        headers={"X-Forwarded-For": "1.2.3.4, 5.6.7.8"},
+        headers=headers,
         environ_base={"REMOTE_ADDR": "10.0.0.1"},
     )
-    assert resp_cero.status_code == 200
-    assert resp_cero.get_json() == {"remote_addr": "10.0.0.1", "limiter_ip": "10.0.0.1"}
+    assert resp.status_code == 200
+    assert resp.get_json() == {"remote_addr": "10.0.0.1", "limiter_ip": "10.0.0.1"}
 
 
-def test_s1_limiter_separa_contadores_por_ip_real_detras_del_proxy(monkeypatch):
-    """S1: el límite de /auth (10/minute) y el límite por defecto sin token usan la IP real."""
+def test_s1_produccion_ignora_x_forwarded_for():
+    """S1: X-Forwarded-For se ignora siempre, también en producción."""
+    prueba, _ = _app_echo_ip(is_production=True)
+    client = prueba.test_client()
+    proxy = {"REMOTE_ADDR": "10.0.0.1"}
+
+    # Sin X-Real-IP, X-Forwarded-For no sustituye la IP de la conexión.
+    resp_sin_real = client.get(
+        "/ip",
+        headers={"X-Forwarded-For": "1.2.3.4, 5.6.7.8"},
+        environ_base=proxy,
+    )
+    assert resp_sin_real.status_code == 200
+    assert resp_sin_real.get_json() == {"remote_addr": "10.0.0.1", "limiter_ip": "10.0.0.1"}
+
+    # Con X-Real-IP válida, prevalece X-Real-IP e ignora X-Forwarded-For.
+    resp_con_real = client.get(
+        "/ip",
+        headers={"X-Real-IP": "5.6.7.8", "X-Forwarded-For": "1.2.3.4"},
+        environ_base=proxy,
+    )
+    assert resp_con_real.status_code == 200
+    assert resp_con_real.get_json() == {"remote_addr": "5.6.7.8", "limiter_ip": "5.6.7.8"}
+
+    # Con X-Real-IP inválida, cae a REMOTE_ADDR y no recurre a X-Forwarded-For.
+    resp_invalida = client.get(
+        "/ip",
+        headers={"X-Real-IP": "abc", "X-Forwarded-For": "5.6.7.8"},
+        environ_base=proxy,
+    )
+    assert resp_invalida.status_code == 200
+    assert resp_invalida.get_json() == {"remote_addr": "10.0.0.1", "limiter_ip": "10.0.0.1"}
+
+
+def test_s1_fuera_de_produccion_ignora_x_real_ip_y_x_forwarded_for():
+    """S1: fuera de producción aplicar_ip_real no hace nada e ignora X-Real-IP y X-Forwarded-For."""
+    prueba, wsgi_original = _app_echo_ip(is_production=False)
+    assert prueba.wsgi_app == wsgi_original
+
+    client = prueba.test_client()
+    proxy = {"REMOTE_ADDR": "10.0.0.1"}
+
+    resp_v4 = client.get(
+        "/ip",
+        headers={"X-Real-IP": "5.6.7.8", "X-Forwarded-For": "1.2.3.4"},
+        environ_base=proxy,
+    )
+    assert resp_v4.status_code == 200
+    assert resp_v4.get_json() == {"remote_addr": "10.0.0.1", "limiter_ip": "10.0.0.1"}
+
+    resp_v6 = client.get(
+        "/ip",
+        headers={"X-Real-IP": "2001:db8::1"},
+        environ_base=proxy,
+    )
+    assert resp_v6.status_code == 200
+    assert resp_v6.get_json() == {"remote_addr": "10.0.0.1", "limiter_ip": "10.0.0.1"}
+
+
+def test_s1_limiter_separa_contadores_por_x_real_ip_e_ignora_xff(monkeypatch):
+    """S1: el límite por defecto sin token y un 10/minute cuentan por X-Real-IP e ignoran XFF."""
     monkeypatch.setenv("DEFAULT_RATE_LIMIT", "2 per minute")
     prueba = _app_con_limiter_en_memoria()
-    app_module.aplicar_proxy_fix(prueba, 1)
+    app_module.aplicar_ip_real(prueba, is_production=True)
     limiter = crear_limiter(prueba)
 
     @prueba.route("/publico")
@@ -207,49 +253,72 @@ def test_s1_limiter_separa_contadores_por_ip_real_detras_del_proxy(monkeypatch):
     client = prueba.test_client()
     proxy = {"REMOTE_ADDR": "10.0.0.1"}
 
-    # Límite por defecto sin token: dos clientes distintos detrás del mismo proxy no comparten contador.
+    # Límite por defecto sin token: dos clientes con X-Real-IP distinta no comparten contador.
     for _ in range(2):
-        resp = client.get(
-            "/publico", headers={"X-Forwarded-For": "198.51.100.10"}, environ_base=proxy
-        )
+        resp = client.get("/publico", headers={"X-Real-IP": "198.51.100.10"}, environ_base=proxy)
         assert resp.status_code == 200
     assert (
-        client.get(
-            "/publico", headers={"X-Forwarded-For": "198.51.100.10"}, environ_base=proxy
-        ).status_code
+        client.get("/publico", headers={"X-Real-IP": "198.51.100.10"}, environ_base=proxy).status_code
         == 429
     )
-    # Falsificar una IP delante no evade el contador de 198.51.100.10.
+    # Cambiar X-Forwarded-For no da un contador nuevo.
     assert (
         client.get(
             "/publico",
-            headers={"X-Forwarded-For": "203.0.113.99, 198.51.100.10"},
+            headers={"X-Real-IP": "198.51.100.10", "X-Forwarded-For": "203.0.113.99"},
             environ_base=proxy,
         ).status_code
         == 429
     )
     assert (
+        client.get("/publico", headers={"X-Real-IP": "203.0.113.20"}, environ_base=proxy).status_code
+        == 200
+    )
+
+    # Sin X-Real-IP, variar X-Forwarded-For tampoco da un contador nuevo (todo cuenta en 10.0.0.1).
+    assert (
         client.get(
-            "/publico", headers={"X-Forwarded-For": "203.0.113.20"}, environ_base=proxy
+            "/publico", headers={"X-Forwarded-For": "198.51.100.91"}, environ_base=proxy
         ).status_code
         == 200
+    )
+    assert (
+        client.get(
+            "/publico", headers={"X-Forwarded-For": "198.51.100.92"}, environ_base=proxy
+        ).status_code
+        == 200
+    )
+    assert (
+        client.get(
+            "/publico", headers={"X-Forwarded-For": "198.51.100.93"}, environ_base=proxy
+        ).status_code
+        == 429
     )
 
     # Límite de 10/minute (como /auth): dos IP distintas detrás del mismo proxy no comparten contador.
     for _ in range(10):
         resp = client.post(
-            "/auth-simulado", headers={"X-Forwarded-For": "198.51.100.30"}, environ_base=proxy
+            "/auth-simulado", headers={"X-Real-IP": "198.51.100.30"}, environ_base=proxy
         )
         assert resp.status_code == 200
     assert (
         client.post(
-            "/auth-simulado", headers={"X-Forwarded-For": "198.51.100.30"}, environ_base=proxy
+            "/auth-simulado", headers={"X-Real-IP": "198.51.100.30"}, environ_base=proxy
+        ).status_code
+        == 429
+    )
+    # Variar X-Forwarded-For no reinicia ni separa el contador de 10/minute.
+    assert (
+        client.post(
+            "/auth-simulado",
+            headers={"X-Real-IP": "198.51.100.30", "X-Forwarded-For": "203.0.113.88"},
+            environ_base=proxy,
         ).status_code
         == 429
     )
     assert (
         client.post(
-            "/auth-simulado", headers={"X-Forwarded-For": "203.0.113.40"}, environ_base=proxy
+            "/auth-simulado", headers={"X-Real-IP": "203.0.113.40"}, environ_base=proxy
         ).status_code
         == 200
     )
